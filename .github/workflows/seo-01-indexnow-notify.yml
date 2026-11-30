@@ -1,0 +1,60 @@
+name: SEO-01 IndexNow public change notifications
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/seo-01-indexnow-notify.yml','qa/indexnow-notify.mjs']
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: indexnow-jamharah-public
+  cancel-in-progress: false
+jobs:
+  notify:
+    if: github.repository == 'aljamharah/jmr-free-ci' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run offline safety and change detection tests
+        run: node qa/indexnow-notify.mjs --self-test
+      - name: Load only the public verification key from the pinned private build
+        shell: bash
+        env:
+          READ_TOKEN: ${{ secrets.JMR_PRIVATE_REPO_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl --silent --show-error --fail --max-time 25 -H "Authorization: Bearer $READ_TOKEN" -H "Accept: application/vnd.github.raw+json" 'https://api.github.com/repos/aljamharah/aljamharah/contents/scripts/build_public_site.mjs?ref=37087072bcb8cd7bdbfbb441a952c3342ac03cbd' -o "$RUNNER_TEMP/indexnow-key-source.mjs"
+          node --input-type=module <<'NODE'
+          import {readFileSync,appendFileSync,unlinkSync} from "node:fs";
+          const file=process.env.RUNNER_TEMP+"/indexnow-key-source.mjs";
+          const text=readFileSync(file,"utf8");unlinkSync(file);
+          const matches=[...text.matchAll(/const indexNowKey="([a-f0-9]{32})";/g)];
+          if(matches.length!==1)throw Error("Expected one public verification key");
+          const key=matches[0][1];
+          console.log("::add-mask::"+key);
+          appendFileSync(process.env.GITHUB_ENV,"INDEXNOW_KEY="+key+"\n");
+          NODE
+      - name: Restore accepted public page fingerprints
+        uses: actions/cache/restore@v4
+        with:
+          path: .indexnow-state
+          key: indexnow-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            indexnow-v1-
+      - name: Verify live ownership and manifest, then submit only new or changed public URLs
+        id: notify
+        run: node qa/indexnow-notify.mjs
+      - name: Save successfully accepted fingerprints
+        if: steps.notify.outputs.state_ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .indexnow-state
+          key: indexnow-v1-${{ github.run_id }}-${{ github.run_attempt }}
