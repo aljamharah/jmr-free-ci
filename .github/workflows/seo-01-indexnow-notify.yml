@@ -1,9 +1,11 @@
 name: SEO-01 IndexNow public change notifications
-# One controlled run to verify Bing accepts the published key; schedule remains paused.
+# Initial notification received HTTP 202. Ownership validation remains pending at Bing.
 on:
   push:
     branches: [main]
     paths: ['.github/workflows/seo-01-indexnow-notify.yml']
+  schedule:
+    - cron: '17 */2 * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -52,7 +54,7 @@ jobs:
         id: notify
         run: node qa/indexnow-notify.mjs
       - name: Save successfully accepted fingerprints
-        if: steps.notify.outputs.state_ready == 'true'
+        if: always() && steps.notify.outputs.state_ready == 'true'
         uses: actions/cache/save@v4
         with:
           path: .indexnow-state
