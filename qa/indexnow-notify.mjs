@@ -64,7 +64,7 @@ async function notify(key,previous,request=fetch,bootstrap=false){
  const state=Object.fromEntries(Object.keys(pages).filter(u=>Object.hasOwn(previous,u)).map(u=>[u,previous[u]]));
  if(!batch.length)return {state,submitted:0,remaining:0,status:0};
  const r=await request(ENDPOINT,{method:"POST",redirect:"error",signal:AbortSignal.timeout(30000),headers:{"Content-Type":"application/json; charset=utf-8"},body:JSON.stringify({host:new URL(ORIGIN).hostname,key,urlList:batch})});
- if(![200,202].includes(r.status))throw Error("IndexNow submission not accepted; HTTP "+r.status);
+ if(![200,202].includes(r.status)){const error=Error("IndexNow submission not accepted; HTTP "+r.status);error.httpStatus=r.status;throw error;}
  for(const u of batch)state[u]=pages[u];
  return {state,submitted:batch.length,remaining:pending.length-batch.length,status:r.status};
 }
@@ -91,15 +91,27 @@ async function selfTest(){
 }
 if(process.argv.includes("--self-test"))await selfTest();
 else{
+ const path=process.env.INDEXNOW_STATE||".indexnow-state/snapshot.json";
+ const hold=path+".hold";
  try{
-  const path=process.env.INDEXNOW_STATE||".indexnow-state/snapshot.json";
+  if(process.env.GITHUB_EVENT_NAME!=="workflow_dispatch"){
+   let paused=false;try{await readFile(hold,"utf8");paused=true;}catch(e){if(e.code!=="ENOENT")throw e;}
+   if(paused){console.log("INDEXNOW_PAUSED ownership or payload rejected; manual review required");process.exit(0);}
+  }
   let previous={},bootstrap=false;
   try{previous=validPages(JSON.parse(await readFile(path,"utf8")));}catch(e){if(e.code!=="ENOENT")throw Error("Invalid stored notification state");bootstrap=true;}
   const result=await notify(process.env.INDEXNOW_KEY,previous,fetch,bootstrap);
   console.log("INDEXNOW_BOOTSTRAP "+bootstrap);
   await mkdir(dirname(path),{recursive:true});
   await writeFile(path+".tmp",JSON.stringify(result.state),"utf8");await rename(path+".tmp",path);
+  if(process.env.GITHUB_EVENT_NAME==="workflow_dispatch"&&result.submitted>0){const {rm}=await import("node:fs/promises");await rm(hold,{force:true});}
   console.log("INDEXNOW_RESULT submitted="+result.submitted+" remaining="+result.remaining+" http="+result.status);
   if(process.env.GITHUB_OUTPUT)await writeFile(process.env.GITHUB_OUTPUT,"state_ready=true\n",{flag:"a"});
- }catch(e){console.error("INDEXNOW_FAIL "+(e.message||"unknown").replace(/[a-f0-9]{32,}/g,"[redacted]"));process.exitCode=1;}
+ }catch(e){
+  if([403,422].includes(e.httpStatus)){
+   await mkdir(dirname(path),{recursive:true});await writeFile(hold,String(e.httpStatus),"utf8");
+   if(process.env.GITHUB_OUTPUT)await writeFile(process.env.GITHUB_OUTPUT,"state_ready=true\n",{flag:"a"});
+  }
+  console.error("INDEXNOW_FAIL "+(e.message||"unknown").replace(/[a-f0-9]{32,}/g,"[redacted]"));process.exitCode=1;
+ }
 }
