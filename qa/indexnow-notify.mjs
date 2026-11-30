@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {readFile,mkdir,writeFile,rename} from "node:fs/promises";
 import {dirname} from "node:path";
 const ORIGIN="https://aljamharah.pages.dev";
-const ENDPOINT="https://api.indexnow.org/indexnow";
+const ENDPOINT="https://www.bing.com/indexnow";
 const URL_PATTERN=/^https:\/\/aljamharah\.pages\.dev\/(?:|catalog|lexicon|library|poets|jmr|(?:poet|poem|book)--[A-Za-z0-9_-]{1,180})$/;
 const LIMIT=1000;
 const validKey=k=>typeof k==="string"&&/^[a-f0-9]{32}$/.test(k);
@@ -55,13 +55,15 @@ async function preflight(key,request=fetch){
  if(JSON.stringify(Object.keys(pages).sort())!==JSON.stringify(urls))throw Error("Public manifest/sitemap mismatch; refuse submission");
  return pages;
 }
-async function notify(key,previous,request=fetch){
+async function notify(key,previous,request=fetch,bootstrap=false){
  validPages(previous);
  const pages=await preflight(key,request);
+ // The existing sitemap is already discovered. On first setup, notify only the recently updated homepage.
+ if(bootstrap)previous=Object.fromEntries(Object.entries(pages).filter(([url])=>url!==ORIGIN+"/"));
  const pending=changed(pages,previous),batch=pending.slice(0,LIMIT);
  const state=Object.fromEntries(Object.keys(pages).filter(u=>Object.hasOwn(previous,u)).map(u=>[u,previous[u]]));
  if(!batch.length)return {state,submitted:0,remaining:0,status:0};
- const r=await request(ENDPOINT,{method:"POST",redirect:"error",signal:AbortSignal.timeout(30000),headers:{"Content-Type":"application/json; charset=utf-8"},body:JSON.stringify({host:new URL(ORIGIN).hostname,key,keyLocation:ORIGIN+"/"+key+".txt",urlList:batch})});
+ const r=await request(ENDPOINT,{method:"POST",redirect:"error",signal:AbortSignal.timeout(30000),headers:{"Content-Type":"application/json; charset=utf-8"},body:JSON.stringify({host:new URL(ORIGIN).hostname,key,urlList:batch})});
  if(![200,202].includes(r.status))throw Error("IndexNow submission not accepted; HTTP "+r.status);
  for(const u of batch)state[u]=pages[u];
  return {state,submitted:batch.length,remaining:pending.length-batch.length,status:r.status};
@@ -76,6 +78,7 @@ async function selfTest(){
   if(url===ENDPOINT){calls.push(JSON.parse(opts.body));return new Response(null,{status});}
   throw Error("Unexpected request");
  };
+ const first=await notify(key,{},fake,true);assert.equal(first.submitted,1);assert.deepEqual(calls[0].urlList,[home]);assert.equal(first.state[poem],b);calls=[];
  let result=await notify(key,{},fake);assert.equal(result.submitted,2);assert.equal(calls.length,1);assert.deepEqual(calls[0].urlList,[home,poem].sort());
  result=await notify(key,result.state,fake);assert.equal(result.submitted,0);assert.equal(calls.length,1);
  pages[poem]=a;result=await notify(key,result.state,fake);assert.equal(result.submitted,1);assert.deepEqual(calls.at(-1).urlList,[poem]);
@@ -90,9 +93,10 @@ if(process.argv.includes("--self-test"))await selfTest();
 else{
  try{
   const path=process.env.INDEXNOW_STATE||".indexnow-state/snapshot.json";
-  let previous={};
-  try{previous=validPages(JSON.parse(await readFile(path,"utf8")));}catch(e){if(e.code!=="ENOENT")throw Error("Invalid stored notification state");}
-  const result=await notify(process.env.INDEXNOW_KEY,previous);
+  let previous={},bootstrap=false;
+  try{previous=validPages(JSON.parse(await readFile(path,"utf8")));}catch(e){if(e.code!=="ENOENT")throw Error("Invalid stored notification state");bootstrap=true;}
+  const result=await notify(process.env.INDEXNOW_KEY,previous,fetch,bootstrap);
+  console.log("INDEXNOW_BOOTSTRAP "+bootstrap);
   await mkdir(dirname(path),{recursive:true});
   await writeFile(path+".tmp",JSON.stringify(result.state),"utf8");await rename(path+".tmp",path);
   console.log("INDEXNOW_RESULT submitted="+result.submitted+" remaining="+result.remaining+" http="+result.status);
