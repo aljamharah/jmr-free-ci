@@ -1,6 +1,9 @@
 name: SEO-01 IndexNow public change notifications
-# Scheduled notifications remain paused until IndexNow accepts live ownership.
+# One controlled run to verify Bing accepts the published key; schedule remains paused.
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/seo-01-indexnow-notify.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -42,9 +45,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .indexnow-state
-          key: indexnow-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: indexnow-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            indexnow-v1-
+            indexnow-v2-
       - name: Verify live ownership and manifest, then submit only new or changed public URLs
         id: notify
         run: node qa/indexnow-notify.mjs
@@ -53,4 +56,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .indexnow-state
-          key: indexnow-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: indexnow-v2-${{ github.run_id }}-${{ github.run_attempt }}
