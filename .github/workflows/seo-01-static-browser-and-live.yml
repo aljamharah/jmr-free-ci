@@ -1,0 +1,152 @@
+name: SEO-01 read-only static browser and public HTTP qualification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/seo-01-static-browser-and-live.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: aljamharah/aljamharah
+          ref: 8d6a470a69e04575a82d9dfe7f9a0008b19ddc5e
+          token: ${{ secrets.JMR_PRIVATE_REPO_READ_TOKEN }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: aljamharah/aljamharah
+          ref: 2744cabf10aa4bf10d4915566c49c4bafa43884c
+          token: ${{ secrets.JMR_PRIVATE_REPO_READ_TOKEN }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify exact candidate and sanitized output delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = 8d6a470a69e04575a82d9dfe7f9a0008b19ddc5e
+          test "$(git -C baseline rev-parse HEAD)" = 2744cabf10aa4bf10d4915566c49c4bafa43884c
+          (cd candidate && node scripts/build_public_site.mjs) > "$RUNNER_TEMP/seo-candidate.log" 2>&1 || { echo "Candidate build failed"; exit 1; }
+          (cd baseline && node scripts/build_public_site.mjs) > "$RUNNER_TEMP/seo-baseline.log" 2>&1 || { echo "Baseline build failed"; exit 1; }
+          node --input-type=module <<'NODE'
+          import {readFileSync} from 'node:fs';
+          import assert from 'node:assert/strict';
+          const read=p=>JSON.parse(readFileSync(p,'utf8'));
+          const old=new Map(read('baseline/build-reports/dist-inventory.json').files.map(f=>[f.path,f.sha256]));
+          const next=new Map(read('candidate/build-reports/dist-inventory.json').files.map(f=>[f.path,f.sha256]));
+          const changed=new Set(['assets/jamharah-share.js','index.html','catalog.html','lexicon.html','library.html','poets.html','jmr.html','reader.html','book.html','poem.html','poet.html','search.html','sitemap.xml']);
+          let retained=0,updated=0,added=0;
+          for(const [p,h] of old){assert.ok(next.has(p),'unexpected removal'); if(next.get(p)===h)retained++;else{assert.ok(changed.has(p),'unexpected changed pre-existing asset');updated++;}}
+          for(const p of next.keys())if(!old.has(p)){assert.ok(p==='assets/jamharah-seo.js'||/^(poet|poem|book)--[A-Za-z0-9_-]+\.html$/.test(p)||/^sitemap-\d+\.xml$/.test(p),'unexpected new asset');added++;}
+          assert.ok(next.size<=20000);
+          console.log('SEO_DIST_DELTA_PASS retained='+retained+' updated='+updated+' added='+added+' total='+next.size);
+          NODE
+      - name: Install disposable browser test tooling
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/seo-browser"
+          cd "$RUNNER_TEMP/seo-browser"
+          npm install --no-audit --no-fund --no-save --package-lock=false playwright@1.56.1
+          if ! command -v google-chrome >/dev/null 2>&1; then npx playwright install chromium; fi
+      - name: Exercise static and legacy details in a local sanitized-only server
+        shell: bash
+        env:
+          DIST: ${{ github.workspace }}/candidate/dist
+        run: |
+          cd "$RUNNER_TEMP/seo-browser"
+          node --input-type=module <<'NODE'
+          import {createServer} from 'node:http';
+          import {readFile,stat} from 'node:fs/promises';
+          import {resolve,extname} from 'node:path';
+          import assert from 'node:assert/strict';
+          import {chromium} from 'playwright';
+          const root=resolve(process.env.DIST);
+          const mime={'.html':'text/html; charset=utf-8','.json':'application/json','.js':'application/javascript','.css':'text/css','.xml':'application/xml','.png':'image/png','.woff2':'font/woff2','.svg':'image/svg+xml'};
+          const server=createServer(async(req,res)=>{
+            try{
+              const u=new URL(req.url,'http://localhost');let path=u.pathname==='/'?'/index.html':u.pathname;
+              if(!extname(path))path+='.html';
+              const file=resolve(root,'.'+path);
+              if(!file.startsWith(root+'/')||!(await stat(file)).isFile())throw Error();
+              res.writeHead(200,{'content-type':mime[extname(file)]||'application/octet-stream'});res.end(await readFile(file));
+            }catch{res.writeHead(404);res.end('Not found');}
+          });
+          await new Promise(r=>server.listen(0,'127.0.0.1',r));
+          const origin='http://127.0.0.1:'+server.address().port;
+          let browser;let phase='startup',checks=0;
+          try{
+            try{browser=await chromium.launch({channel:'chrome',headless:true,args:['--no-sandbox']});}catch{browser=await chromium.launch({headless:true,args:['--no-sandbox']});}
+            const xml=await readFile(root+'/sitemap.xml','utf8');
+            const paths=[...xml.matchAll(/<loc>https:\/\/aljamharah\.pages\.dev(\/[^<]*)<\/loc>/g)].map(m=>m[1]);
+            for(const kind of ['poet','poem','book']){
+              phase='select '+kind;
+              const path=paths.find(p=>p.startsWith('/'+kind+'--'));assert.ok(path);
+              const id=path.split('--').slice(1).join('--');
+              const old='/'+kind+'.html?'+(kind==='book'?'id':'slug')+'='+encodeURIComponent(id);
+              for(const js of [false,true]){
+                for(const width of js?[390,1280]:[390]){
+                  const context=await browser.newContext({viewport:{width,height:844},javaScriptEnabled:js,locale:'ar'});
+                  await context.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort());
+                  for(const target of js?[path,old]:[path]){
+                    phase=kind+' '+(target===old?'legacy':'static')+' js='+js+' width='+width;
+                    const page=await context.newPage();let errors=0;page.on('pageerror',()=>errors++);
+                    const response=await page.goto(origin+target,{waitUntil:'domcontentloaded',timeout:20000});assert.equal(response.status(),200);
+                    if(js)await page.waitForFunction(()=>document.querySelector('link[rel=canonical]')?.href.includes('--'),{},{timeout:20000});
+                    const canonical=await page.locator('link[rel=canonical]').getAttribute('href');
+                    assert.equal(canonical,'https://aljamharah.pages.dev'+path);
+                    assert.ok((await page.title()).endsWith(' | الجمهرة'));
+                    assert.equal(await page.locator('script#jamharah-seo-schema').count(),1);
+                    const selector=kind==='book'?'#bookPanel h1':kind==='poet'?'#profileHero h1':'#poemHero h1';
+                    const h=page.locator(selector);await h.waitFor({state:'visible',timeout:20000});assert.ok(!(await h.textContent()).includes('تحميل'));
+                    if(kind==='poem')assert.ok(await page.locator('#poemVerses .verse-line').count()>0);
+                    if(kind==='poet')assert.ok((await page.locator('#biography').textContent()).trim().length>0);
+                    if(js){await page.waitForTimeout(250);assert.equal(errors,0);}
+                    checks++;await page.close();
+                  }
+                  await context.close();
+                }
+              }
+            }
+            console.log('SEO_BROWSER_PASS checks='+checks);
+          }catch{console.log('SEO_BROWSER_FAIL phase='+phase);process.exitCode=1;}
+          finally{await browser?.close();server.close();}
+          NODE
+  public-http:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check public HTTP only, without credentials, AI requests or protected previews
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          const origin='https://aljamharah.pages.dev';
+          const get=async path=>fetch(origin+path,{redirect:'follow',signal:AbortSignal.timeout(15000)});
+          const root=await get('/');assert.equal(root.status,200);
+          assert.ok(!/noindex/i.test(root.headers.get('x-robots-tag')||''));
+          const html=await root.text();assert.ok(html.includes('الجمهرة'));
+          const robots=await get('/robots.txt');assert.equal(robots.status,200);
+          assert.match(await robots.text(),/Sitemap:\s*https:\/\/aljamharah\.pages\.dev\/sitemap\.xml/);
+          const sitemap=await get('/sitemap.xml');assert.equal(sitemap.status,200);
+          const xml=await sitemap.text();assert.match(xml,/<urlset|<sitemapindex/);
+          const urls=[...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map(x=>x[1]);
+          assert.ok(urls.length>0);
+          const details=urls.filter(x=>x.startsWith(origin+'/')&&/\/(poet|poem|book)--/.test(x));
+          let checked=0;
+          for(const kind of ['poet','poem','book']){
+            const url=details.find(x=>x.startsWith(origin+'/'+kind+'--'));if(!url)continue;
+            const response=await get(new URL(url).pathname);assert.equal(response.status,200);
+            assert.equal(response.url,url);
+            const body=await response.text();assert.ok(body.includes('href="'+url+'"'));assert.ok(body.includes('application/ld+json'));
+            assert.match(body,/<title>[^<]+ \| الجمهرة<\/title>/);
+            checked++;
+          }
+          console.log('SEO_PUBLIC_HTTP_PASS urls='+urls.length+' new_detail_samples='+checked);
+          NODE
