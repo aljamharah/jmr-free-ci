@@ -1,10 +1,6 @@
 name: SEO-01 IndexNow public change notifications
+# Scheduled notifications remain paused until IndexNow accepts live ownership.
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/seo-01-indexnow-notify.yml','qa/indexnow-notify.mjs']
-  schedule:
-    - cron: '17 */2 * * *'
   workflow_dispatch:
 permissions:
   contents: read
