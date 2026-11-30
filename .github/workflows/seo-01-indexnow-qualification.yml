@@ -1,0 +1,62 @@
+name: SEO-01 IndexNow public output qualification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/seo-01-indexnow-qualification.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: aljamharah/aljamharah
+          ref: 37087072bcb8cd7bdbfbb441a952c3342ac03cbd
+          token: ${{ secrets.JMR_PRIVATE_REPO_READ_TOKEN }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: aljamharah/aljamharah
+          ref: 7b34adf9fa9ea6f3aec9a89a1069c05572e90d92
+          token: ${{ secrets.JMR_PRIVATE_REPO_READ_TOKEN }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify pinned public builds and exact output delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = 37087072bcb8cd7bdbfbb441a952c3342ac03cbd
+          test "$(git -C baseline rev-parse HEAD)" = 7b34adf9fa9ea6f3aec9a89a1069c05572e90d92
+          (cd candidate && node scripts/check_site_foundation.mjs && node scripts/build_public_site.mjs) > "$RUNNER_TEMP/indexnow-candidate.log" 2>&1 || { echo "Candidate qualification failed"; exit 1; }
+          (cd baseline && node scripts/build_public_site.mjs) > "$RUNNER_TEMP/indexnow-baseline.log" 2>&1 || { echo "Baseline build failed"; exit 1; }
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          const read=p=>JSON.parse(readFileSync(p,'utf8'));
+          const old=new Map(read('baseline/build-reports/dist-inventory.json').files.map(f=>[f.path,f.sha256]));
+          const next=new Map(read('candidate/build-reports/dist-inventory.json').files.map(f=>[f.path,f.sha256]));
+          for(const [p,h] of old)assert.equal(next.get(p),h,'Previously published file changed');
+          const added=[...next.keys()].filter(p=>!old.has(p));
+          assert.equal(added.length,2);
+          assert.ok(added.includes('indexnow-manifest.json'));
+          const keyFile=added.find(p=>/^[a-f0-9]{32}\.txt$/.test(p));
+          assert.ok(keyFile,'Missing public verification file');
+          assert.ok(readFileSync('candidate/dist/'+keyFile,'utf8')===keyFile.slice(0,-4),'Key file mismatch');
+          const manifest=read('candidate/dist/indexnow-manifest.json');
+          assert.equal(manifest.version,1);
+          const urls=[...readFileSync('candidate/dist/sitemap.xml','utf8').matchAll(/<loc>([^<]+)<\/loc>/g)].map(m=>m[1]).sort();
+          assert.deepEqual(Object.keys(manifest.pages).sort(),urls);
+          assert.ok(Object.values(manifest.pages).every(x=>/^[a-f0-9]{64}$/.test(x)));
+          assert.ok(urls.every(x=>/^https:\/\/aljamharah\.pages\.dev\/(?:|catalog|lexicon|library|poets|jmr|(?:poet|poem|book)--[A-Za-z0-9_-]+)$/.test(x)));
+          console.log('INDEXNOW_QUALIFIED unchanged='+old.size+' added='+added.length+' urls='+urls.length);
+          NODE
+          git -C candidate diff --quiet
+          git -C baseline diff --quiet
+          echo "No private content uploaded, no API submissions, no deployment writes."
