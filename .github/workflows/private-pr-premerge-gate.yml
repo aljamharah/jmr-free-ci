@@ -10,6 +10,10 @@ on:
         description: "Exact 40-character PR head SHA"
         required: true
         type: string
+      expected_base_sha:
+        description: "Exact 40-character reviewed main SHA"
+        required: true
+        type: string
       head_branch:
         description: "Same-repository PR head branch (not a fork)"
         required: true
@@ -19,6 +23,11 @@ on:
         type: boolean
         required: true
         default: true
+      expected_dist_diff_sha256:
+        description: "Locally reviewed static diff SHA-256, required when parity is false"
+        type: string
+        required: false
+        default: ""
 permissions:
   contents: read
 concurrency:
@@ -26,14 +35,16 @@ concurrency:
   cancel-in-progress: false
 jobs:
   gate:
-    if: github.repository == 'aljamharah/jmr-free-ci' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'aljamharah/jmr-free-ci' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == 'aljamharah' && github.triggering_actor == 'aljamharah'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
       PRIVATE_PR_NUMBER: ${{ inputs.pr_number }}
       EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+      EXPECTED_BASE_SHA: ${{ inputs.expected_base_sha }}
       EXPECTED_HEAD_BRANCH: ${{ inputs.head_branch }}
       STRICT_DIST_PARITY: ${{ inputs.require_dist_parity == true }}
+      EXPECTED_DIST_DIFF_SHA256: ${{ inputs.expected_dist_diff_sha256 }}
     steps:
       - name: Pin PR Git ref, same-repository head branch and current main via Contents Read token
         id: pin
@@ -46,10 +57,16 @@ jobs:
           const pr=process.env.PRIVATE_PR_NUMBER;
           const branch=process.env.EXPECTED_HEAD_BRANCH;
           const expected=(process.env.EXPECTED_HEAD_SHA||'').toLowerCase();
+          const expectedBase=(process.env.EXPECTED_BASE_SHA||'').toLowerCase();
+          const strict=process.env.STRICT_DIST_PARITY, diff=process.env.EXPECTED_DIST_DIFF_SHA256||'';
           if(!/^[1-9][0-9]{0,5}$/.test(pr||'') || !/^[a-f0-9]{40}$/.test(expected) ||
+             !/^[a-f0-9]{40}$/.test(expectedBase) || expected===expectedBase ||
              !/^[a-zA-Z0-9][a-zA-Z0-9./_-]{0,140}$/.test(branch||'') ||
              branch.includes('..')||branch.includes('//')||branch.endsWith('/')||branch==='main'){
             throw Error('Untrusted PR number, branch, or SHA: no checkout');
+          }
+          if(!((strict==='true'&&diff==='')||(strict==='false'&&/^[a-f0-9]{64}$/.test(diff)))){
+            throw Error('Review and pin the static diff before checkout, or use strict parity');
           }
           const token=process.env.PRIVATE_REPO_READ_TOKEN;
           if(!token||token.length<12)throw Error('Read-only private source token missing');
@@ -71,7 +88,7 @@ jobs:
             }));
           }
           const all=refs(),base=all.get('refs/heads/main');
-          if(!/^[a-f0-9]{40}$/.test(base||'')||
+          if(base!==expectedBase||
              all.get('refs/heads/'+branch)!==expected||
              all.get('refs/pull/'+pr+'/head')!==expected){
             throw Error('PR ref, same-repository branch or SHA drifted; fail closed');
@@ -79,6 +96,12 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT,'base_sha='+base+'\nhead_sha='+expected+'\n');
           console.log('GIT_REF_PIN_OK pr='+pr+' sha='+expected.slice(0,12)+' main='+base.slice(0,12));
           NODE
+      - name: Checkout the free CI harness without retaining credentials
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
       - name: Checkout pinned main without retaining credentials
         uses: actions/checkout@v4
         with:
@@ -96,7 +119,8 @@ jobs:
           path: candidate
           fetch-depth: 0
           persist-credentials: false
-      - name: Create ephemeral local merge against pinned main; never push
+      - name: Create ephemeral local merge in the same direction as a merge into main
+        id: merge
         env:
           BASE_SHA: ${{ steps.pin.outputs.base_sha }}
           HEAD_SHA: ${{ steps.pin.outputs.head_sha }}
@@ -105,7 +129,19 @@ jobs:
           test "$(git -C baseline rev-parse HEAD)" = "$BASE_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$HEAD_SHA"
           git -C candidate cat-file -e "$BASE_SHA^{commit}"
-          git -C candidate -c user.name='Ephemeral Audit' -c user.email='audit@invalid.example' merge --no-ff --no-edit "$BASE_SHA" >/dev/null
+          if git -C candidate merge-base --is-ancestor "$HEAD_SHA" "$BASE_SHA"; then
+            echo "::error::The pinned head does not add changes to the pinned base."
+            exit 1
+          fi
+          if ! (
+            git -C candidate checkout --detach "$BASE_SHA" &&
+            git -C candidate -c user.name='Ephemeral Audit' -c user.email='audit@invalid.example' merge --no-ff --no-edit "$HEAD_SHA"
+          ) >"$RUNNER_TEMP/ci01-local-merge.log" 2>&1; then
+            echo "::error::The pinned head cannot be merged into the pinned base."
+            exit 1
+          fi
+          printf 'merge_commit=%s\nmerge_tree=%s\n' "$(git -C candidate rev-parse HEAD)" \
+            "$(git -C candidate rev-parse 'HEAD^{tree}')" >>"$GITHUB_OUTPUT"
           echo "Disposable merge completed. No GitHub branch changed."
       - uses: actions/setup-node@v4
         with:
@@ -115,40 +151,55 @@ jobs:
           python-version: '3.12'
       - name: Install free validation dependencies
         run: python -m pip install --disable-pip-version-check python-frontmatter pyyaml >/dev/null
-      - name: Run complete source, Quran, JMR and CMS foundation checks
+      - name: Run the library validation and shared site foundation checks
         working-directory: candidate
         run: |
           set -euo pipefail
-          if ! node scripts/check_site_foundation.mjs >/tmp/private-pr-gate-foundation.log 2>&1; then
-            echo "::error::Virtual-merge foundation regression tests failed"
-            grep '^FAILED:\|^Jamharah technical foundation:' /tmp/private-pr-gate-foundation.log || true
+          if ! python scripts/validate_library.py >"$RUNNER_TEMP/ci01-library.log" 2>&1; then
+            echo "::error::Virtual-merge library validation failed; inspect via private local replay."
             exit 1
           fi
-          grep '^Jamharah technical foundation:' /tmp/private-pr-gate-foundation.log
+          if ! node scripts/check_site_foundation.mjs >"$RUNNER_TEMP/ci01-foundation.log" 2>&1; then
+            echo "::error::Virtual-merge foundation regression tests failed"
+            exit 1
+          fi
+          grep -E '^Jamharah technical foundation: [0-9]+/[0-9]+ checks passed\.$' "$RUNNER_TEMP/ci01-foundation.log"
       - name: Build independent sanitized baseline and candidate
         run: |
           set -euo pipefail
           (cd baseline && node scripts/build_public_site.mjs >/tmp/jmr-baseline-build.log 2>&1) || { echo "::error::Baseline build failed"; exit 1; }
           (cd candidate && node scripts/build_public_site.mjs >/tmp/jmr-candidate-build.log 2>&1) || { echo "::error::Candidate build failed"; exit 1; }
-      - name: Check strict published dist parity unless expressly opted out
+      - name: Verify tracked private files and merged tree
         env:
-          STRICT_DIST_PARITY: ${{ github.event_name != 'workflow_dispatch' || inputs.require_dist_parity == true }}
+          BASE_SHA: ${{ steps.pin.outputs.base_sha }}
+          MERGE_COMMIT: ${{ steps.merge.outputs.merge_commit }}
+          MERGE_TREE: ${{ steps.merge.outputs.merge_tree }}
         run: |
           set -euo pipefail
-          if [ "$STRICT_DIST_PARITY" = "true" ]; then
-            (cd candidate && node scripts/validation/compare-public-dist.mjs ../baseline/build-reports/dist-inventory.json build-reports/dist-inventory.json)
-          else
-            echo "::warning::Strict dist parity disabled: manual review of every published output change is MANDATORY."
+          test "$(git -C baseline rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$MERGE_COMMIT"
+          test "$(git -C candidate rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          git -C baseline diff --exit-code --quiet HEAD --
+          git -C candidate diff --exit-code --quiet HEAD --
+      - name: Verify published bytes against strict parity or the approved static difference
+        run: |
+          set -euo pipefail
+          if ! node harness/scripts/premerge-dist.mjs verify baseline candidate >"$RUNNER_TEMP/ci01-dist.log" 2>&1; then
+            echo "::error::Published files were unsafe or differed from the reviewed output."
+            exit 1
           fi
+          grep -E '^CI01_DIST_GATE mode=(identical|reviewed-change) files=[0-9]+ changes=[0-9]+ sha256=[a-f0-9]{64}$' "$RUNNER_TEMP/ci01-dist.log"
       - name: Recheck branch, PR ref and main using Git Contents Read; publish summary
         env:
           PRIVATE_REPO_READ_TOKEN: ${{ secrets.JMR_PRIVATE_REPO_READ_TOKEN }}
           BASE_SHA: ${{ steps.pin.outputs.base_sha }}
           HEAD_SHA: ${{ steps.pin.outputs.head_sha }}
+          MERGE_TREE: ${{ steps.merge.outputs.merge_tree }}
         run: |
           node --input-type=module <<'NODE'
           import {appendFileSync} from 'node:fs';
           import {execFileSync} from 'node:child_process';
+          import {createHash} from 'node:crypto';
           const token=process.env.PRIVATE_REPO_READ_TOKEN;
           const pr=process.env.PRIVATE_PR_NUMBER,branch=process.env.EXPECTED_HEAD_BRANCH;
           const env={...process.env,GIT_CONFIG_COUNT:'1',
@@ -170,21 +221,18 @@ jobs:
              refs.get('refs/pull/'+pr+'/head')!==process.env.HEAD_SHA){
             throw Error('Main or PR head moved during test: fail closed');
           }
+          const binding=createHash('sha256')
+            .update([process.env.BASE_SHA,process.env.HEAD_SHA,process.env.MERGE_TREE].join('\n')+'\n').digest('hex');
           appendFileSync(process.env.GITHUB_STEP_SUMMARY,
             '# Private PR exact SHA premerge check\n\n'+
             '- PR number and same-repository Git branch refs: matched exact pinned head SHA\n'+
             '- Current main SHA unchanged during test\n'+
             '- Ephemeral local merge: PASS\n'+
+            '- SHA-256 of exact main/head/merged tree (one SHA per line): '+binding+'\n'+
             '- Foundation regression tests and sanitized builds: PASS\n'+
-            '- Strict static dist parity: '+(process.env.STRICT_DIST_PARITY==='true'?'PASS':'DISABLED; explicit review required')+'\n'+
+            '- Static dist verification: '+(process.env.STRICT_DIST_PARITY==='true'?'identical':'reviewed static change matched')+'\n'+
             '- No remote writes, merges, model requests or Cloudflare changes\n'+
             '- Limitation: Contents Read cannot check whether PR is open/closed; check it before merge.\n'+
             '- Advisory CI evidence ONLY; not enforced branch protection.\n');
           console.log('PREMERGE_GATE_OK pr='+pr+' sha='+process.env.HEAD_SHA.slice(0,12));
           NODE
-      - name: Verify no tracked private source mutation
-        run: |
-          set -euo pipefail
-          git -C baseline diff --exit-code
-          git -C candidate diff --exit-code
-          echo "Tracked source unchanged; no deployment or remote write."
